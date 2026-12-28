@@ -1,0 +1,107 @@
+name: Build quico WASM with js2
+
+on:
+  workflow_dispatch:
+    inputs:
+      js2_ref:
+        description: js2 commit or branch
+        default: 871e42fd33
+      comment_id:
+        description: Issue comment in loopdive/js2 that holds the scripts
+        default: "8129248759"
+
+permissions:
+  contents: read
+
+env:
+  QUICO_URL: https://github.com/user-attachments/files/36824871/quico-bundle-min-3.js
+  QUICO_SHA256: 4a03360585e902609f8d7c27a94b57568acfe768f076a9cd88e27aa15b38a7a6
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Add swap on small runners (the compile needs about 9 GB)
+        run: |
+          if [ "$(awk '/MemTotal/ {print $2}' /proc/meminfo)" -lt 12000000 ]; then
+            sudo fallocate -l 8G /swapfile-js2
+            sudo chmod 600 /swapfile-js2
+            sudo mkswap /swapfile-js2
+            sudo swapon /swapfile-js2
+          fi
+          free -h
+
+      - name: Get js2
+        env:
+          JS2_REF: ${{ inputs.js2_ref }}
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: |
+          git clone --filter=blob:none https://github.com/loopdive/js2.git js2
+          cd js2
+          git checkout "$JS2_REF"
+          git rev-parse HEAD
+          corepack enable
+          pnpm install
+
+      - name: Get the bundle and the scripts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT_ID: ${{ inputs.comment_id }}
+        run: |
+          mkdir app
+          cd app
+          curl -fL -o quico.js "$QUICO_URL"
+          echo "$QUICO_SHA256  quico.js" | sha256sum -c -
+          gh api "repos/loopdive/js2/issues/comments/$COMMENT_ID" --jq .body > ../comment.md
+          python3 - <<'PY'
+          import re
+          text = open("../comment.md", encoding="utf-8").read().replace("\r\n", "\n")
+          files = dict(re.findall(r"^cat > (\S+) <<'EOF'\n(.*?)^EOF$", text, re.M | re.S))
+          wanted = {"app.js", "handler.js", "cert.js", "clock.mjs", "node.mjs", "js.mjs", "packets.mjs"}
+          if set(files) != wanted:
+              raise SystemExit(f"Expected {sorted(wanted)}, found {sorted(files)}")
+          for name, body in files.items():
+              open(name, "w", encoding="utf-8").write(body)
+          PY
+          sha256sum *.js *.mjs
+
+      - name: Compile to WASM
+        run: |
+          APP="$PWD/app"
+          cd js2
+          NODE_OPTIONS=--max-old-space-size=9000 node --import tsx src/cli.ts "$APP/app.js" --out "$APP/out"
+          pnpm exec esbuild "$APP/out/app.imports.js" --bundle --platform=node --format=esm \
+            --alias:@loopdive/js2/runtime="$PWD/src/runtime.ts" --outfile="$APP/out/app.host.mjs"
+          ls -l "$APP/out"
+
+      - name: Upload the WASM binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: quico-wasm
+          path: app/out/
+          if-no-files-found: error
+
+      - name: Check that WASM behaves like Node
+        run: |
+          export JS2="$PWD/js2"
+          cd app
+          node node.mjs 32 words.json > node.txt
+          node js.mjs out 32 words.json > wasm.txt
+          cmp node.txt wasm.txt && echo same
+
+      - name: Upload the scripts and test output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: replay
+          path: |
+            app/*.js
+            app/*.mjs
+            app/*.json
+            app/*.txt
+          if-no-files-found: warn
